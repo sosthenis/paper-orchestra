@@ -8,6 +8,9 @@ import subprocess
 import zipfile
 import io
 import re
+import hmac
+import threading
+import time
 
 import requests
 import streamlit as st
@@ -18,12 +21,64 @@ load_dotenv(ROOT / ".env")
 st.set_page_config(page_title="PaperOrchestra BR", page_icon="📚", layout="wide")
 st.title("PaperOrchestra BR | Research Studio")
 st.caption("Produção científica assistida por IA • Base Google Research • design by @sosthenislt")
-st.warning("Uso local, por pesquisador autorizado. Não envie dados sigilosos ou pessoais às APIs. Revise todas as afirmações, referências e resultados.")
+# Hosted deployments fail closed; only a deliberately configured local run bypasses login.
+HOSTED = os.getenv("PAPERBR_HOSTED") == "1" or bool(os.getenv("RENDER"))
+@st.cache_resource
+def server_guard():
+    return {"lock": threading.Lock(), "attempts": [], "runs": [], "active": False}
+
+guard = server_guard()
+if HOSTED:
+    secret = os.getenv("PAPERBR_ACCESS_TOKEN", "")
+    if len(secret) < 32:
+        st.error("Acesso bloqueado. Administrador: configure PAPERBR_ACCESS_TOKEN (32 ou mais caracteres aleatórios).")
+        st.stop()
+    if not st.session_state.get("paperbr_authenticated"):
+        with st.form("access"):
+            entered = st.text_input("Chave de acesso", type="password")
+            login = st.form_submit_button("Entrar")
+        if login:
+            now = time.monotonic()
+            with guard["lock"]:
+                guard["attempts"] = [t for t in guard["attempts"] if now - t < 60]
+                allowed = len(guard["attempts"]) < 10
+                if allowed:
+                    guard["attempts"].append(now)
+            if not allowed:
+                st.error("Limite temporário de tentativas atingido.")
+            elif hmac.compare_digest(entered.encode(), secret.encode()):
+                st.session_state.paperbr_authenticated = True
+                st.rerun()
+            else:
+                st.error("Chave inválida.")
+        st.stop()
+    if st.sidebar.button("Sair"):
+        st.session_state.clear()
+        st.rerun()
+GENERATION_ENABLED = not HOSTED or os.getenv("PAPERBR_ENABLE_GENERATION") == "1"
+st.warning("Uso restrito. Não envie dados sigilosos ou pessoais às APIs. Revise todas as afirmações, referências e resultados.")
+if not GENERATION_ENABLED:
+    st.info("Geração desativada pelo administrador. Pesquisa e auditoria bibliográfica disponíveis após autenticação.")
+
+def reserve_run():
+    now = time.monotonic()
+    with guard["lock"]:
+        guard["runs"] = [t for t in guard["runs"] if now - t < 86400]
+        if guard["active"] or len(guard["runs"]) >= 2:
+            return False
+        guard["runs"].append(now)
+        guard["active"] = True
+        return True
+
+def release_run():
+    with guard["lock"]:
+        guard["active"] = False
+
 tabs = st.tabs(["Manuscrito", "Pesquisa bibliográfica", "Auditoria DOI", "Orientações"])
 with st.sidebar:
     st.header("Configuração")
-    writer = st.text_input("Modelo de redação", "gemini-3.1-pro-preview")
-    reflection = st.text_input("Modelo de revisão", "gemini-3.1-pro-preview")
+    writer = st.text_input("Modelo de redação", os.getenv("PAPERBR_WRITER_MODEL", "gemini-3.1-pro-preview"), disabled=HOSTED)
+    reflection = st.text_input("Modelo de revisão", os.getenv("PAPERBR_REFLECTION_MODEL", "gemini-3.1-pro-preview"), disabled=HOSTED)
     templates = sorted(p.name for p in (ROOT / "templates").iterdir() if p.is_dir() and not p.name.startswith("."))
     template = st.selectbox("Template LaTeX disponível", templates)
     cutoff = st.text_input("Limite da literatura (AAAA-MM)", datetime.now().strftime("%Y-%m"))
@@ -40,9 +95,13 @@ with tabs[0]:
         log = st.text_area("Resultados reais, dados, limitações e registros experimentais", height=220)
         figures = st.file_uploader("Figuras existentes (opcional)", type=["png","jpg","jpeg","pdf"], accept_multiple_files=True)
         confirmed = st.checkbox("Autorizo o envio dos materiais aos provedores configurados e reconheço a necessidade de revisão humana.")
-        submit = st.form_submit_button("Gerar manuscrito", type="primary")
+        submit = st.form_submit_button("Gerar manuscrito", type="primary", disabled=not GENERATION_ENABLED)
     if submit:
-        if not all([title.strip(), idea.strip(), log.strip(), writer.strip(), reflection.strip(), template, confirmed]):
+        if not GENERATION_ENABLED:
+            st.error("Geração desativada.")
+        elif len(title) > 500 or len(idea) + len(log) > 100000 or sum(f.size for f in (figures or [])) > 20000000:
+            st.error("Limite de material excedido (100 mil caracteres e 20 MB de figuras).")
+        elif not all([title.strip(), idea.strip(), log.strip(), writer.strip(), reflection.strip(), template, confirmed]):
             st.error("Preencha os campos e confirme o consentimento.")
         elif not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cutoff):
             st.error("Informe a data no formato AAAA-MM.")
@@ -70,8 +129,15 @@ with tabs[0]:
                        "--writer_model_name", writer, "--reflection_model_name", reflection,
                        "--research_cutoff", cutoff, "--use_plotting", "false"]
                 try:
-                    with st.spinner("Pipeline científico em execução. Mantenha a sessão aberta."):
-                        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+                    if not reserve_run():
+                        st.error("Limite de execução atingido: uma simultânea e duas por 24h por processo.")
+                        st.stop()
+                    try:
+                        child_env = {k: v for k, v in os.environ.items() if k != "PAPERBR_ACCESS_TOKEN"}
+                        with st.spinner("Pipeline científico em execução. Mantenha a sessão aberta."):
+                            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=child_env)
+                    finally:
+                        release_run()
                     if proc.returncode:
                         st.error(f"O pipeline retornou código {proc.returncode}. Consulte a configuração e o terminal local.")
                     else:
@@ -99,7 +165,7 @@ with tabs[0]:
                         else:
                             st.error("O pipeline terminou sem os artefatos esperados.")
                 except subprocess.TimeoutExpired:
-                    st.error("Tempo limite excedido (60 minutos).")
+                    st.error("Tempo limite excedido (30 minutos).")
                 except OSError:
                     st.error("Não foi possível executar o pipeline local.")
     if "paper_pdf" in st.session_state:
@@ -154,5 +220,5 @@ with tabs[3]:
 4. Audite referências e compare resultados com os dados de origem.
 5. Ajuste o formato às exigências do periódico e declare o uso de IA quando aplicável.
 
-**Limites:** a preferência de idioma é enviada como instrução, não garantida. Os templates disponíveis são os do projeto original; ABNT/UFC e DOCX ainda não foram implementados. A busca Crossref é independente da revisão automatizada. O modo de geração de código para gráficos foi desativado nesta interface por segurança. Execute o motor em ambiente isolado, com permissões mínimas. Não publique esta interface sem autenticação, isolamento e limites de custo.
+**Limites:** a preferência de idioma é enviada como instrução, não garantida. Os templates disponíveis são os do projeto original; ABNT/UFC e DOCX ainda não foram implementados. A busca Crossref é independente da revisão automatizada. O modo de geração de código para gráficos foi desativado nesta interface por segurança. Execute o motor em ambiente isolado, com permissões mínimas. A autenticação compartilhada e as quotas em memória são controles básicos de protótipo; não equivalem a isolamento multiusuário nem a limite financeiro de API.
 """)
