@@ -88,6 +88,7 @@ with st.sidebar:
     st.write("Semantic Scholar:", "configurado" if os.getenv("SEMANTIC_SCHOLAR_API_KEY") else "não configurado")
 with tabs[0]:
     st.subheader("Material de pesquisa")
+    st.caption("Versão 0.2 — validação de artefatos e diagnóstico de falhas")
     with st.form("paper"):
         title = st.text_input("Título provisório")
         language = st.selectbox("Idioma solicitado", ["Português (Brasil)", "Inglês"])
@@ -138,32 +139,61 @@ with tabs[0]:
                             proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=child_env)
                     finally:
                         release_run()
-                    if proc.returncode:
-                        st.error(f"O pipeline retornou código {proc.returncode}. Consulte a configuração e o terminal local.")
+                    pdf = out / "final_paper.pdf"
+                    source = out / "latex_writeup"
+                    refined = out / "content_refinement_workdir"
+                    final_tex = refined / "final_refined_paper.tex"
+                    draft = source / "raw_draft_paper.tex"
+                    # The upstream CLI may exit 0 after the engine returns False.
+                    # Require actual manuscript and PDF, not just template assets.
+                    pdf_ok = pdf.is_file() and pdf.stat().st_size > 5
+                    if pdf_ok:
+                        with pdf.open("rb") as handle:
+                            pdf_ok = handle.read(5) == b"%PDF-"
+                    tex_ok = final_tex.is_file() and final_tex.stat().st_size > 0
+                    if not tex_ok and (refined / "main.tex").is_file():
+                        final_tex = refined / "main.tex"
+                        tex_ok = final_tex.stat().st_size > 0
+                    if proc.returncode or not (pdf_ok and tex_ok):
+                        st.error("Geração incompleta: o motor não entregou um manuscrito final e PDF válidos.")
+                        status = {
+                            "Código de saída": proc.returncode,
+                            "Estrutura": (out / "outline.json").is_file(),
+                            "Revisão bibliográfica": (out / "literature_agent_output" / "citation_map.json").is_file(),
+                            "Rascunho": draft.is_file(),
+                            "LaTeX final": tex_ok,
+                            "PDF final": pdf_ok,
+                        }
+                        st.json(status)
+                        # Report only known error categories, never raw provider logs,
+                        # research content, credentials or exception payloads.
+                        log_text = (proc.stdout + "\n" + proc.stderr).lower()
+                        patterns = [
+                            ("Credencial rejeitada ou autorização insuficiente", r"api_key_invalid|invalid api key|incorrect api key|unauthenticated|permission_denied|\b401\b|\b403\b"),
+                            ("Quota ou limite de requisições", r"resource_exhausted|rate.limit|insufficient_quota|\b429\b"),
+                            ("Modelo/recurso não localizado", r"model_not_found|model.*not found|not_found|\b404\b"),
+                            ("Erro de compilação LaTeX", r"latex error|emergency stop|fatal error occurred|latexmk: errors"),
+                            ("Arquivo exigido não encontrado", r"filenotfounderror|no such file or directory"),
+                            ("Possível limite de memória", r"memoryerror|out of memory|oom.kill"),
+                            ("Falha de comunicação ou indisponibilidade", r"service_unavailable|connectionerror|timeout|\b503\b"),
+                        ]
+                        hints = [label for label, pattern in patterns if re.search(pattern, log_text)]
+                        st.write("Indícios automáticos (não confirmam a causa):", "; ".join(hints) if hints else "Nenhuma categoria reconhecida.")
+                        print("PaperBR incomplete:", status, "categories:", hints, flush=True)
+                        if draft.is_file() and draft.stat().st_size:
+                            st.download_button("Baixar rascunho parcial (não validado)", draft.read_bytes(), "rascunho_parcial.tex", "text/plain")
                     else:
-                        pdf = out / "final_paper.pdf"
-                        if pdf.is_file():
-                            st.session_state.paper_pdf = pdf.read_bytes()
-                        source = out / "latex_writeup"
-                        final_tex = out / "content_refinement_workdir" / "final_refined_paper.tex"
                         archive = io.BytesIO()
                         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
-                            if source.is_dir():
-                                for f in source.rglob("*"):
-                                    if f.is_file() and not f.is_symlink() and f.name not in {"template.tex", "raw_draft_paper.tex", "main.tex"}:
-                                        z.write(f, "latex/" + f.relative_to(source).as_posix())
-                            if final_tex.is_file():
-                                z.write(final_tex, "latex/main.tex")
-                            elif (source / "main.tex").is_file():
-                                z.write(source / "main.tex", "latex/main.tex")
-                            if pdf.is_file():
-                                z.write(pdf, "final_paper.pdf")
-                            count = len(z.namelist())
-                        if count:
-                            st.session_state.paper_zip = archive.getvalue()
-                            st.success("Artefatos gerados. Revisão científica obrigatória.")
-                        else:
-                            st.error("O pipeline terminou sem os artefatos esperados.")
+                            assets = refined if refined.is_dir() else source
+                            for f in assets.rglob("*"):
+                                if f.is_file() and not f.is_symlink() and f.suffix.lower() in {".tex", ".bib", ".sty", ".bst", ".cls", ".png", ".jpg", ".jpeg", ".pdf", ".eps"} and f.name not in {"template.tex", "raw_draft_paper.tex", "main.tex", "final_refined_paper.tex"}:
+                                    z.write(f, "latex/" + f.relative_to(assets).as_posix())
+                            z.write(final_tex, "latex/main.tex")
+                            z.write(pdf, "final_paper.pdf")
+                        st.session_state.paper_pdf = pdf.read_bytes()
+                        st.session_state.paper_zip = archive.getvalue()
+                        st.success("Manuscrito e PDF gerados. Revisão científica obrigatória.")
                 except subprocess.TimeoutExpired:
                     st.error("Tempo limite excedido (30 minutos).")
                 except OSError:
