@@ -105,7 +105,10 @@ with st.sidebar:
                     )
                     if resp.ok:
                         methods = resp.json().get("supportedGenerationMethods", [])
-                        st.success("Modelo localizado e API respondeu.") if "generateContent" in methods else st.warning("Modelo localizado, mas geração de conteúdo não confirmada.")
+                        if "generateContent" in methods:
+                            st.success("Modelo localizado e API respondeu (HTTP 200). Suporte a generateContent anunciado.")
+                        else:
+                            st.warning("Modelo localizado, mas geração de conteúdo não confirmada.")
                     else:
                         st.error(f"API Gemini retornou HTTP {resp.status_code}.")
                         if resp.status_code in (400, 401, 403):
@@ -116,9 +119,43 @@ with st.sidebar:
                             st.caption("Confira quota e faturamento.")
             except (requests.RequestException, ValueError):
                 st.error("Não foi possível consultar a API Gemini.")
+with st.sidebar:
+    st.caption("Teste opcional: envia somente uma instrução sintética à API. Pode consumir uma pequena quantidade de créditos.")
+    if st.button("Testar geração Gemini (resposta curta)"):
+        key = os.getenv("GEMINI_API_KEY", "")
+        model_id = writer.removeprefix("models/")
+        if not key or not re.fullmatch(r"[A-Za-z0-9._-]+", model_id):
+            st.error("Chave ou modelo não configurado corretamente.")
+        else:
+            try:
+                response = requests.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/" + model_id + ":generateContent",
+                    headers={"x-goog-api-key": key},
+                    json={"contents": [{"parts": [{"text": "Responda apenas OK."}]}],
+                          "generationConfig": {"maxOutputTokens": 32}},
+                    timeout=30,
+                )
+                if response.ok:
+                    candidates = response.json().get("candidates", [])
+                    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+                    generated = any(p.get("text", "").strip() and not p.get("thought", False) for p in parts)
+                    if generated:
+                        st.success("Geração de texto Gemini confirmada (HTTP 200).")
+                    else:
+                        st.warning("HTTP 200, mas nenhum texto final retornado. Teste inconclusivo.")
+                else:
+                    st.error(f"Falha de geração Gemini: HTTP {response.status_code}.")
+                    if response.status_code == 429:
+                        st.caption("Verifique quotas e faturamento.")
+                    elif response.status_code in (400, 401, 403):
+                        st.caption("Verifique configuração, credencial e permissões.")
+                    elif response.status_code == 404:
+                        st.caption("Modelo indisponível.")
+            except (requests.RequestException, ValueError, TypeError, KeyError):
+                st.error("Teste de geração inconclusivo: falha de comunicação ou resposta inesperada.")
 with tabs[0]:
     st.subheader("Material de pesquisa")
-    st.caption("Versão 0.3 — diagnóstico de API e validação de artefatos")
+    st.caption("Versão 0.3.1 — diagnóstico Gemini corrigido")
     with st.form("paper"):
         title = st.text_input("Título provisório")
         language = st.selectbox("Idioma solicitado", ["Português (Brasil)", "Inglês"])
