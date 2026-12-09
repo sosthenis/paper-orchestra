@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import zipfile
 import io
+import json
 import re
 import hmac
 import threading
@@ -86,9 +87,38 @@ with st.sidebar:
     st.write("Gemini / Vertex:", "configurado" if os.getenv("GEMINI_API_KEY") or (os.getenv("VERTEX_AI_PROJECT") and os.getenv("VERTEX_AI_LOCATION")) else "não configurado")
     st.write("OpenAI:", "configurado" if os.getenv("OPENAI_API_KEY") else "não configurado")
     st.write("Semantic Scholar:", "configurado" if os.getenv("SEMANTIC_SCHOLAR_API_KEY") else "não configurado")
+with st.sidebar:
+    if st.button("Verificar conexão Gemini (sem gerar texto)"):
+        key = os.getenv("GEMINI_API_KEY", "")
+        if not key:
+            st.error("GEMINI_API_KEY ausente.")
+        else:
+            try:
+                # Metadata only: no manuscript data or generation request.
+                model_id = writer.removeprefix("models/")
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", model_id):
+                    st.error("Identificador de modelo inválido.")
+                else:
+                    resp = requests.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models/" + model_id,
+                        headers={"x-goog-api-key": key}, timeout=15,
+                    )
+                    if resp.ok:
+                        methods = resp.json().get("supportedGenerationMethods", [])
+                        st.success("Modelo localizado e API respondeu.") if "generateContent" in methods else st.warning("Modelo localizado, mas geração de conteúdo não confirmada.")
+                    else:
+                        st.error(f"API Gemini retornou HTTP {resp.status_code}.")
+                        if resp.status_code in (400, 401, 403):
+                            st.caption("Confira chave, permissões, região e restrições.")
+                        elif resp.status_code == 404:
+                            st.caption("Modelo indisponível para esta API. Confira os modelos disponíveis no AI Studio.")
+                        elif resp.status_code == 429:
+                            st.caption("Confira quota e faturamento.")
+            except (requests.RequestException, ValueError):
+                st.error("Não foi possível consultar a API Gemini.")
 with tabs[0]:
     st.subheader("Material de pesquisa")
-    st.caption("Versão 0.2 — validação de artefatos e diagnóstico de falhas")
+    st.caption("Versão 0.3 — diagnóstico de API e validação de artefatos")
     with st.form("paper"):
         title = st.text_input("Título provisório")
         language = st.selectbox("Idioma solicitado", ["Português (Brasil)", "Inglês"])
@@ -119,10 +149,14 @@ with tabs[0]:
                 instructions = f"# {title}\n\nIdioma solicitado: {language}. Não inventar resultados ou referências. Indicar lacunas de evidência.\n\n"
                 (raw / "idea_sparse.md").write_text(instructions + idea, encoding="utf-8")
                 (raw / "experimental_log.md").write_text(log, encoding="utf-8")
+                figure_info = []
                 for idx, item in enumerate(figures or []):
                     suffix = Path(item.name).suffix.lower()
                     if suffix in {".png", ".jpg", ".jpeg", ".pdf"}:
-                        (raw / "figures" / f"figura_{idx+1}{suffix}").write_bytes(item.getvalue())
+                        name = f"figura_{idx+1}{suffix if suffix != '.jpeg' else '.jpg'}"
+                        (raw / "figures" / name).write_bytes(item.getvalue())
+                        figure_info.append({"name": name, "caption": f"Figura {idx+1} fornecida pelo pesquisador; legenda a validar."})
+                (raw / "figures" / "info.json").write_text(json.dumps(figure_info, ensure_ascii=False), encoding="utf-8")
                 out = run / "output"
                 cmd = [sys.executable, str(ROOT / "paper_writing_cli.py"),
                        "--raw_materials_dir", str(raw), "--output_dir", str(out),
