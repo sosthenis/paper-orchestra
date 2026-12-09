@@ -1,0 +1,158 @@
+"""PaperOrchestra BR: interface local e independente do pipeline original."""
+from pathlib import Path
+from datetime import datetime
+import os
+import sys
+import tempfile
+import subprocess
+import zipfile
+import io
+import re
+
+import requests
+import streamlit as st
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+st.set_page_config(page_title="PaperOrchestra BR", page_icon="📚", layout="wide")
+st.title("PaperOrchestra BR | Research Studio")
+st.caption("Produção científica assistida por IA • Base Google Research • design by @sosthenislt")
+st.warning("Uso local, por pesquisador autorizado. Não envie dados sigilosos ou pessoais às APIs. Revise todas as afirmações, referências e resultados.")
+tabs = st.tabs(["Manuscrito", "Pesquisa bibliográfica", "Auditoria DOI", "Orientações"])
+with st.sidebar:
+    st.header("Configuração")
+    writer = st.text_input("Modelo de redação", "gemini-3.1-pro-preview")
+    reflection = st.text_input("Modelo de revisão", "gemini-3.1-pro-preview")
+    templates = sorted(p.name for p in (ROOT / "templates").iterdir() if p.is_dir() and not p.name.startswith("."))
+    template = st.selectbox("Template LaTeX disponível", templates)
+    cutoff = st.text_input("Limite da literatura (AAAA-MM)", datetime.now().strftime("%Y-%m"))
+    st.caption("Credenciais lidas do arquivo .env local. Não são exibidas nem salvas no Git.")
+    st.write("Gemini / Vertex:", "configurado" if os.getenv("GEMINI_API_KEY") or (os.getenv("VERTEX_AI_PROJECT") and os.getenv("VERTEX_AI_LOCATION")) else "não configurado")
+    st.write("OpenAI:", "configurado" if os.getenv("OPENAI_API_KEY") else "não configurado")
+    st.write("Semantic Scholar:", "configurado" if os.getenv("SEMANTIC_SCHOLAR_API_KEY") else "não configurado")
+with tabs[0]:
+    st.subheader("Material de pesquisa")
+    with st.form("paper"):
+        title = st.text_input("Título provisório")
+        language = st.selectbox("Idioma solicitado", ["Português (Brasil)", "Inglês"])
+        idea = st.text_area("Problema, hipótese, objetivos e metodologia", height=220)
+        log = st.text_area("Resultados reais, dados, limitações e registros experimentais", height=220)
+        figures = st.file_uploader("Figuras existentes (opcional)", type=["png","jpg","jpeg","pdf"], accept_multiple_files=True)
+        confirmed = st.checkbox("Autorizo o envio dos materiais aos provedores configurados e reconheço a necessidade de revisão humana.")
+        submit = st.form_submit_button("Gerar manuscrito", type="primary")
+    if submit:
+        if not all([title.strip(), idea.strip(), log.strip(), writer.strip(), reflection.strip(), template, confirmed]):
+            st.error("Preencha os campos e confirme o consentimento.")
+        elif not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cutoff):
+            st.error("Informe a data no formato AAAA-MM.")
+        elif not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY") or (os.getenv("VERTEX_AI_PROJECT") and os.getenv("VERTEX_AI_LOCATION"))):
+            st.error("Configure as credenciais no arquivo .env.")
+        else:
+            st.session_state.pop("paper_zip", None)
+            st.session_state.pop("paper_pdf", None)
+            with tempfile.TemporaryDirectory(prefix="paperbr_") as tmp:
+                run = Path(tmp)
+                raw = run / "raw"
+                raw.mkdir()
+                (raw / "figures").mkdir()
+                instructions = f"# {title}\n\nIdioma solicitado: {language}. Não inventar resultados ou referências. Indicar lacunas de evidência.\n\n"
+                (raw / "idea_sparse.md").write_text(instructions + idea, encoding="utf-8")
+                (raw / "experimental_log.md").write_text(log, encoding="utf-8")
+                for idx, item in enumerate(figures or []):
+                    suffix = Path(item.name).suffix.lower()
+                    if suffix in {".png", ".jpg", ".jpeg", ".pdf"}:
+                        (raw / "figures" / f"figura_{idx+1}{suffix}").write_bytes(item.getvalue())
+                out = run / "output"
+                cmd = [sys.executable, str(ROOT / "paper_writing_cli.py"),
+                       "--raw_materials_dir", str(raw), "--output_dir", str(out),
+                       "--latex_template_dir", str(ROOT / "templates" / template),
+                       "--writer_model_name", writer, "--reflection_model_name", reflection,
+                       "--research_cutoff", cutoff, "--use_plotting", "false"]
+                try:
+                    with st.spinner("Pipeline científico em execução. Mantenha a sessão aberta."):
+                        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+                    if proc.returncode:
+                        st.error(f"O pipeline retornou código {proc.returncode}. Consulte a configuração e o terminal local.")
+                    else:
+                        pdf = out / "final_paper.pdf"
+                        if pdf.is_file():
+                            st.session_state.paper_pdf = pdf.read_bytes()
+                        source = out / "latex_writeup"
+                        final_tex = out / "content_refinement_workdir" / "final_refined_paper.tex"
+                        archive = io.BytesIO()
+                        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+                            if source.is_dir():
+                                for f in source.rglob("*"):
+                                    if f.is_file() and not f.is_symlink() and f.name not in {"template.tex", "raw_draft_paper.tex", "main.tex"}:
+                                        z.write(f, "latex/" + f.relative_to(source).as_posix())
+                            if final_tex.is_file():
+                                z.write(final_tex, "latex/main.tex")
+                            elif (source / "main.tex").is_file():
+                                z.write(source / "main.tex", "latex/main.tex")
+                            if pdf.is_file():
+                                z.write(pdf, "final_paper.pdf")
+                            count = len(z.namelist())
+                        if count:
+                            st.session_state.paper_zip = archive.getvalue()
+                            st.success("Artefatos gerados. Revisão científica obrigatória.")
+                        else:
+                            st.error("O pipeline terminou sem os artefatos esperados.")
+                except subprocess.TimeoutExpired:
+                    st.error("Tempo limite excedido (60 minutos).")
+                except OSError:
+                    st.error("Não foi possível executar o pipeline local.")
+    if "paper_pdf" in st.session_state:
+        st.download_button("Baixar PDF", st.session_state.paper_pdf, "artigo.pdf", "application/pdf")
+    if "paper_zip" in st.session_state:
+        st.download_button("Baixar pacote LaTeX", st.session_state.paper_zip, "paper_orchestra_br.zip", "application/zip")
+with tabs[1]:
+    st.subheader("Busca independente no Crossref")
+    query = st.text_input("Termos de busca (públicos)")
+    if st.button("Pesquisar literatura") and query.strip():
+        try:
+            response = requests.get("https://api.crossref.org/works", params={"query.bibliographic": query, "rows": 15}, timeout=25)
+            response.raise_for_status()
+            rows = []
+            for item in response.json()["message"]["items"]:
+                rows.append({"Título": (item.get("title") or [""])[0], "DOI": item.get("DOI", ""), "Periódico": (item.get("container-title") or [""])[0]})
+            st.dataframe(rows, use_container_width=True)
+            st.caption("Metadados do Crossref; a relevância e o texto integral devem ser avaliados pelo pesquisador.")
+        except (requests.RequestException, ValueError, KeyError):
+            st.error("Falha na consulta ao Crossref.")
+with tabs[2]:
+    st.subheader("Verificação de registros DOI")
+    doi_text = st.text_area("Um DOI por linha (até 20)")
+    if st.button("Verificar DOI"):
+        from urllib.parse import quote
+        results = []
+        for raw_doi in doi_text.splitlines()[:20]:
+            doi = re.sub(r"^https?://(?:dx\.)?doi\.org/|^doi:\s*", "", raw_doi.strip(), flags=re.I)
+            if not doi:
+                continue
+            if not re.fullmatch(r"10\.\d{4,9}/\S+", doi):
+                results.append({"DOI": doi, "Status": "Formato inválido"})
+                continue
+            try:
+                response = requests.get("https://api.crossref.org/works/" + quote(doi, safe=""), timeout=12)
+                if response.status_code == 404:
+                    results.append({"DOI": doi, "Status": "Não localizado no Crossref"})
+                else:
+                    response.raise_for_status()
+                    item = response.json()["message"]
+                    results.append({"DOI": doi, "Status": "Registro localizado", "Título": (item.get("title") or [""])[0]})
+            except (requests.RequestException, ValueError, KeyError):
+                results.append({"DOI": doi, "Status": "Consulta inconclusiva"})
+        st.dataframe(results, use_container_width=True)
+        st.caption("Existência de DOI não comprova que a fonte sustenta a afirmação. Outras agências podem registrar DOIs.")
+with tabs[3]:
+    st.markdown("""
+### Fluxo de trabalho
+1. Registre hipótese, método, resultados e limitações reais.
+2. Busque literatura e confira a pertinência dos artigos.
+3. Gere o manuscrito com o motor original.
+4. Audite referências e compare resultados com os dados de origem.
+5. Ajuste o formato às exigências do periódico e declare o uso de IA quando aplicável.
+
+**Limites:** a preferência de idioma é enviada como instrução, não garantida. Os templates disponíveis são os do projeto original; ABNT/UFC e DOCX ainda não foram implementados. A busca Crossref é independente da revisão automatizada. O modo de geração de código para gráficos foi desativado nesta interface por segurança. Execute o motor em ambiente isolado, com permissões mínimas. Não publique esta interface sem autenticação, isolamento e limites de custo.
+""")
